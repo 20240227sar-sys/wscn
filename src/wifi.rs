@@ -1,5 +1,4 @@
-use crate::util::{esc, run};
-use std::process::Command;
+use crate::util::{esc, run_cmd, CmdStatus};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SignalUnit {
@@ -40,6 +39,23 @@ fn opt<T: std::fmt::Display>(v: &Option<T>) -> String {
         .unwrap_or_else(|| "null".into())
 }
 
+fn classify_cmd_failure(tool: &str, status: CmdStatus, stderr: &str) -> String {
+    let detail = stderr.trim();
+    match status {
+        CmdStatus::NotFound => format!("{tool}: command not found (not installed in this environment)"),
+        CmdStatus::PermissionDenied => format!("{tool}: permission denied (requires root or wireless capability)"),
+        CmdStatus::Failed(_) if detail.to_ascii_lowercase().contains("permission")
+            || detail.to_ascii_lowercase().contains("operation not permitted")
+            || detail.to_ascii_lowercase().contains("not authorized") =>
+        {
+            format!("{tool}: permission denied ({detail})")
+        }
+        CmdStatus::Failed(_) if detail.is_empty() => format!("{tool}: command failed"),
+        CmdStatus::Failed(_) => format!("{tool}: {detail}"),
+        CmdStatus::Ok => format!("{tool}: ok"),
+    }
+}
+
 pub fn wifi(args: &[String]) -> Result<(), String> {
     let mut json = false;
     for a in args {
@@ -48,8 +64,9 @@ pub fn wifi(args: &[String]) -> Result<(), String> {
             o => return Err(format!("unknown wifi arg '{o}'")),
         }
     }
-    let nm_err = match Command::new("nmcli")
-        .args([
+    let (nm_status, nm_out, nm_err_raw) = run_cmd(
+        "nmcli",
+        &[
             "-t",
             "-f",
             "BSSID,SSID,SIGNAL,CHAN,FREQ",
@@ -58,16 +75,37 @@ pub fn wifi(args: &[String]) -> Result<(), String> {
             "list",
             "--rescan",
             "yes",
-        ])
-        .output()
-    {
-        Ok(o) if o.status.success() => {
-            let text = String::from_utf8_lossy(&o.stdout);
-            let aps: Vec<Ap> = text.lines().filter_map(parse_nm).collect();
+        ],
+    );
+    let nm_err = if nm_status == CmdStatus::Ok {
+        let aps: Vec<Ap> = nm_out.lines().filter_map(parse_nm).collect();
+        return print_aps(&aps, json);
+    } else if nm_status != CmdStatus::NotFound {
+        // Fallback to cached list on rootless/polkit-restricted systems.
+        let (c_status, c_out, c_err) = run_cmd(
+            "nmcli",
+            &[
+                "-t",
+                "-f",
+                "BSSID,SSID,SIGNAL,CHAN,FREQ",
+                "device",
+                "wifi",
+                "list",
+                "--rescan",
+                "no",
+            ],
+        );
+        if c_status == CmdStatus::Ok {
+            let aps: Vec<Ap> = c_out.lines().filter_map(parse_nm).collect();
             return print_aps(&aps, json);
         }
-        Ok(o) => format!("nmcli: {}", String::from_utf8_lossy(&o.stderr).trim()),
-        Err(e) => format!("nmcli: {e}"),
+        format!(
+            "{} (cached fallback: {})",
+            classify_cmd_failure("nmcli", nm_status, &nm_err_raw),
+            classify_cmd_failure("nmcli", c_status, &c_err)
+        )
+    } else {
+        classify_cmd_failure("nmcli", nm_status, &nm_err_raw)
     };
     try_iw(&nm_err, json)
 }
@@ -86,36 +124,44 @@ fn resolve_iw_outcome(
 }
 
 fn try_iw(nm_err: &str, json: bool) -> Result<(), String> {
-    let (ok_dev, dev, derr) = run("iw", &["dev"]);
+    let (dev_status, dev, derr) = run_cmd("iw", &["dev"]);
+    if dev_status != CmdStatus::Ok {
+        let iw_err = classify_cmd_failure("iw", dev_status, &derr);
+        return Err(format!(
+            "no WiFi data. {nm_err}; {iw_err}. Hint: Wi-Fi scanning requires nmcli/iw with wireless hardware access (often unavailable in PRoot/Termux/containers without root or Termux:API)."
+        ));
+    }
     let mut ifaces: Vec<String> = dev
         .lines()
         .filter_map(|l| l.trim().strip_prefix("Interface "))
         .map(|s| s.trim().into())
         .collect();
     ifaces.sort_by_key(|n| !n.starts_with("wl"));
-    if !ok_dev || ifaces.is_empty() {
-        let detail = if derr.trim().is_empty() {
-            "no wireless interface visible"
-        } else {
-            derr.trim()
-        };
-        return Err(format!("no WiFi data. {nm_err}; iw: {detail}"));
+    if ifaces.is_empty() {
+        return Err(format!(
+            "no WiFi data. {nm_err}; iw: no wireless interface visible. Hint: Wi-Fi scanning requires wireless hardware access."
+        ));
     }
     let mut errs = Vec::new();
     let mut any_ok = false;
+    let mut collected = Vec::new();
     for iface in &ifaces {
-        let (ok, out, err) = run("iw", &["dev", iface, "scan"]);
-        if ok {
+        let (st, out, err) = run_cmd("iw", &["dev", iface, "scan"]);
+        if st == CmdStatus::Ok {
             any_ok = true;
-            let aps = parse_iw(&out);
-            if !aps.is_empty() {
-                return print_aps(&aps, json);
+            for ap in parse_iw(&out) {
+                if !collected
+                    .iter()
+                    .any(|e: &Ap| e.bssid == ap.bssid && e.freq == ap.freq)
+                {
+                    collected.push(ap);
+                }
             }
         } else {
-            errs.push(format!("{iface}: {}", err.trim()));
+            errs.push(classify_cmd_failure(&format!("iw({iface})"), st, &err));
         }
     }
-    let aps = resolve_iw_outcome(nm_err, any_ok, Vec::new(), &errs)?;
+    let aps = resolve_iw_outcome(nm_err, any_ok, collected, &errs)?;
     print_aps(&aps, json)
 }
 
@@ -273,6 +319,31 @@ fn parse_iw(text: &str) -> Vec<Ap> {
     out
 }
 
+fn unescape_iw_ssid(raw: &str) -> String {
+    let mut bytes = Vec::with_capacity(raw.len());
+    let src = raw.as_bytes();
+    let mut i = 0;
+    while i < src.len() {
+        if src[i] == b'\\' && i + 3 < src.len() && src[i + 1] == b'x' {
+            let hi = (src[i + 2] as char).to_digit(16);
+            let lo = (src[i + 3] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                let b = ((h << 4) | l) as u8;
+                if b != 0 {
+                    bytes.push(b);
+                }
+                i += 4;
+                continue;
+            }
+        }
+        if src[i] != 0 {
+            bytes.push(src[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 fn push(
     out: &mut Vec<Ap>,
     bssid: &str,
@@ -285,7 +356,7 @@ fn push(
     }
     let raw = ssid.unwrap_or_default();
     let h = is_iw_hidden_ssid(&raw);
-    let cleaned = raw.replace("\\x00", "").trim_matches('\0').to_string();
+    let cleaned = unescape_iw_ssid(&raw);
     out.push(Ap {
         bssid: bssid.trim().into(),
         ssid: if h { "<hidden>".into() } else { cleaned },
@@ -380,5 +451,24 @@ BSS aa:bb:cc:dd:ee:ff(on wlp2s0)
         let all_fail =
             resolve_iw_outcome("nmcli: missing", false, Vec::new(), &["wlp2s0: EPERM".into()]);
         assert!(all_fail.unwrap_err().contains("wlp2s0: EPERM"));
+    }
+
+    #[test]
+    fn unescape_iw_ssid_decodes_utf8_and_strips_null() {
+        assert_eq!(unescape_iw_ssid(r"Lab\x20WiFi\x00"), "Lab WiFi");
+        assert_eq!(unescape_iw_ssid(r"\xe4\xb8\xad\xe6\x96\x87"), "中文");
+    }
+
+    #[test]
+    fn classify_cmd_failure_distinguishes_missing_and_permission() {
+        assert!(classify_cmd_failure("iw", CmdStatus::NotFound, "").contains("command not found"));
+        assert!(
+            classify_cmd_failure("iw", CmdStatus::PermissionDenied, "")
+                .contains("permission denied")
+        );
+        assert!(
+            classify_cmd_failure("iw", CmdStatus::Failed(Some(1)), "Operation not permitted")
+                .contains("permission denied")
+        );
     }
 }

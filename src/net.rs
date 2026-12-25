@@ -1,4 +1,4 @@
-use crate::util::run;
+use crate::util::{run, run_cmd, CmdStatus};
 
 fn normalize_iface(raw: &str) -> &str {
     let t = raw.trim();
@@ -79,6 +79,14 @@ fn parse_ip_addr(out: &str, family_kw: &str) -> Vec<(String, String)> {
 fn parse_link_ifaces(out: &str) -> Vec<String> {
     let mut ifaces = Vec::new();
     for line in out.lines() {
+        if !line
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_digit())
+            .unwrap_or(false)
+        {
+            continue;
+        }
         if let Some((_, r)) = line.split_once(':') {
             if let Some((n, _)) = r.split_once(':') {
                 let name = normalize_iface(n);
@@ -92,9 +100,18 @@ fn parse_link_ifaces(out: &str) -> Vec<String> {
 }
 
 pub fn net_info() -> Result<(), String> {
-    let (ok, out, err) = run("ip", &["-4", "addr"]);
-    if !ok {
-        return Err(format!("ip -4 addr: {}", err.trim()));
+    let (status4, out, err) = run_cmd("ip", &["-4", "addr"]);
+    match status4 {
+        CmdStatus::Ok => {}
+        CmdStatus::NotFound => {
+            return Err("ip command not found (install iproute2; restricted Android/PRoot environments may block netlink)".into());
+        }
+        CmdStatus::PermissionDenied => {
+            return Err("ip -4 addr: permission denied (restricted environment or SELinux)".into());
+        }
+        CmdStatus::Failed(_) => {
+            return Err(format!("ip -4 addr: {}", err.trim()));
+        }
     }
     println!("=== IPv4 interfaces ===");
     for (iface, cidr) in parse_ip_addr(&out, "inet") {

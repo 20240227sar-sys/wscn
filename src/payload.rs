@@ -1,5 +1,5 @@
 use crate::scan::parse_cidr;
-use crate::util::{append_audit, check_audit_writable, esc, now_utc, sha256_of};
+use crate::util::{append_audit_chained, check_audit_writable, esc, now_utc, sha256_of};
 use std::collections::HashMap;
 use std::env;
 use std::fs::{self, File, OpenOptions};
@@ -54,7 +54,7 @@ struct AuditEvent {
 impl AuditEvent {
     fn to_json(&self) -> String {
         let mut s = format!(
-            "{{\"ts\":\"{}\",\"operator\":\"{}\",\"action\":\"{}\",\"success\":{},\"target_cidr\":\"{}\",\"authorization_ref\":\"{}\",\"payload\":\"{}\"",
+            "{{\"ts\":\"{}\",\"operator\":\"{}\",\"action\":\"{}\",\"success\":{},\"target_cidr\":\"{}\",\"authorization_ref\":\"{}\",\"auth_ref_verified\":false,\"payload\":\"{}\"",
             esc(&self.ts),
             esc(&self.operator),
             esc(&self.action),
@@ -397,17 +397,73 @@ fn unique_temp_path(target_path: &Path) -> Result<(PathBuf, File), String> {
 }
 
 fn record_failure_and_err(log_p: &str, event: &AuditEvent, orig_err: String) -> String {
-    match append_audit(log_p, &event.to_json()) {
+    match append_audit_chained(log_p, &event.to_json()) {
         Ok(()) => orig_err,
         Err(ae) => format!("{orig_err} (audit log write failed for '{log_p}': {ae})"),
     }
 }
 
+fn validate_output_path(out_raw: &str) -> Result<(), String> {
+    if out_raw.trim().is_empty() || out_raw.contains('\0') {
+        return Err("output path must not be empty or contain NUL".into());
+    }
+    if out_raw.chars().any(|c| c.is_control()) {
+        return Err("output path must not contain control characters".into());
+    }
+    let p = Path::new(out_raw);
+    if let Some(parent) = p.parent() {
+        if parent.to_string_lossy().contains("{sha8}") {
+            return Err("{sha8} placeholder is only allowed in the file name, not directory path".into());
+        }
+    }
+    Ok(())
+}
+
+fn place_file_atomic(work_path: &Path, final_path: &Path, overwrite: bool) -> Result<(), String> {
+    if work_path == final_path {
+        return Ok(());
+    }
+    // fsync temp file before publishing so bytes are durable on disk.
+    if let Ok(f) = File::open(work_path) {
+        f.sync_all()
+            .map_err(|e| format!("sync temp file '{}': {e}", work_path.display()))?;
+    }
+    if overwrite {
+        fs::rename(work_path, final_path)
+            .map_err(|e| format!("rename to '{}': {e}", final_path.display()))
+    } else {
+        // Atomic no-clobber on Unix: hard_link fails with AlreadyExists without overwriting.
+        fs::hard_link(work_path, final_path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                format!(
+                    "output '{}' already exists (refusing to overwrite; pass --overwrite to replace)",
+                    final_path.display()
+                )
+            } else {
+                format!("publish to '{}': {e}", final_path.display())
+            }
+        })?;
+        let _ = fs::remove_file(work_path);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 fn finalize_output(
     out_raw: &str,
     work_path: &Path,
     log_p: &str,
+    event: AuditEvent,
+) -> Result<(String, String), String> {
+    finalize_output_with_mode(out_raw, work_path, log_p, event, false)
+}
+
+fn finalize_output_with_mode(
+    out_raw: &str,
+    work_path: &Path,
+    log_p: &str,
     mut event: AuditEvent,
+    overwrite: bool,
 ) -> Result<(String, String), String> {
     let work_str = work_path.to_string_lossy().into_owned();
     let sha = match sha256_of(&work_str) {
@@ -428,8 +484,9 @@ fn finalize_output(
     } else {
         out_raw.to_string()
     };
-    if Path::new(&final_p) != work_path {
-        if let Some(parent) = Path::new(&final_p).parent() {
+    let final_path = Path::new(&final_p);
+    if final_path != work_path {
+        if let Some(parent) = final_path.parent() {
             if !parent.as_os_str().is_empty() {
                 if let Err(e) = fs::create_dir_all(parent) {
                     event.success = false;
@@ -442,20 +499,16 @@ fn finalize_output(
                 }
             }
         }
-        if let Err(e) = fs::rename(work_path, &final_p) {
+        if let Err(e) = place_file_atomic(work_path, final_path, overwrite) {
             event.success = false;
-            event.error = Some(format!("rename to '{final_p}': {e}"));
-            return Err(record_failure_and_err(
-                log_p,
-                &event,
-                format!("rename to '{final_p}': {e}"),
-            ));
+            event.error = Some(e.clone());
+            return Err(record_failure_and_err(log_p, &event, e));
         }
     }
     event.success = true;
     event.output_file = Some(final_p.clone());
     event.output_sha256 = Some(sha.clone());
-    append_audit(log_p, &event.to_json())?;
+    append_audit_chained(log_p, &event.to_json())?;
     Ok((final_p, sha))
 }
 
@@ -483,7 +536,7 @@ pub fn payload(args: &[String]) -> Result<(), String> {
         None::<String>,
         None::<String>,
     );
-    let (mut yes, mut dry) = (false, false);
+    let (mut yes, mut dry, mut overwrite) = (false, false, false);
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -504,6 +557,7 @@ pub fn payload(args: &[String]) -> Result<(), String> {
             "--auth-ref" => auth_f = Some(next_arg(args, &mut i, "--auth-ref")?),
             "--operator" => oper = Some(next_arg(args, &mut i, "--operator")?),
             "--log" => log_f = Some(next_arg(args, &mut i, "--log")?),
+            "--overwrite" => overwrite = true,
             "--yes" => yes = true,
             "--dry-run" => dry = true,
             o => return Err(format!("unknown payload arg '{o}'")),
@@ -562,6 +616,9 @@ pub fn payload(args: &[String]) -> Result<(), String> {
     let _ = parse_cidr(&target)?;
     let auth = resolve_auth_ref(auth_f, env::var("WSCN_AUTH_REF").ok(), &cfg)
         .ok_or("authorization_ref required (--auth-ref/WSCN_AUTH_REF/config)")?;
+    if auth.chars().any(|c| c.is_control()) {
+        return Err("authorization_ref must not contain control characters".into());
+    }
     let oper = oper
         .or_else(|| env::var("USER").ok())
         .unwrap_or_else(|| "unknown".into());
@@ -571,15 +628,13 @@ pub fn payload(args: &[String]) -> Result<(), String> {
         .or_else(|| cfg_get(&cfg, &["output.path", "output"]))
         .or_else(|| cfg_get(&cfg, &["output.name_template"]).map(|t| t.replace("{timestamp}", &tsc)))
         .unwrap_or_else(|| format!("payload_{tsc}.{fmt}"));
-    if out_raw.trim().is_empty() || out_raw.contains('\0') {
-        return Err("output path must not be empty or contain NUL".into());
-    }
+    validate_output_path(&out_raw)?;
     let log_p = log_f
         .or_else(|| cfg_get(&cfg, &["audit.log_path"]))
         .unwrap_or_else(|| "~/.local/state/wscn/audit.log".into());
 
     println!(
-        "About to generate:\n  payload : {pname}\n  lhost   : {lhost}:{lport}\n  target  : {target}\n  auth ref: {auth}\n  out     : {out_raw}"
+        "About to generate:\n  payload : {pname}\n  lhost   : {lhost}:{lport}\n  target  : {target}\n  auth ref: {auth} (self-asserted, not externally verified)\n  out     : {out_raw} (overwrite={overwrite})"
     );
     if dry {
         let mut s = format!(
@@ -680,7 +735,8 @@ pub fn payload(args: &[String]) -> Result<(), String> {
         return Err(record_failure_and_err(&log_p, &ev, msg));
     }
 
-    let (final_p, sha) = finalize_output(&out_raw, &temp_path, &log_p, base_event)?;
+    let (final_p, sha) =
+        finalize_output_with_mode(&out_raw, &temp_path, &log_p, base_event, overwrite)?;
     guard.disarm();
     println!("generated {final_p} sha256={sha}\naudit -> {log_p}");
     Ok(())
@@ -934,5 +990,75 @@ authorization_ref = \"TICKET #42; ok\\\"yes\"\n";
         .map(|s| (*s).to_string())
         .collect();
         assert!(payload(&bad_args).is_err());
+    }
+
+    #[test]
+    fn no_clobber_protects_existing_output_and_overwrite_replaces() {
+        let dir = tmp_dir("noclobber");
+        let log_path = dir.join("audit.log");
+        let out_path = dir.join("existing.bin");
+        fs::write(&out_path, b"ORIGINAL").unwrap();
+
+        let (tmp1, mut f1) = unique_temp_path(&out_path).unwrap();
+        f1.write_all(b"NEW_DATA").unwrap();
+        drop(f1);
+
+        let ev = AuditEvent {
+            ts: "2026-12-25T12:00:00Z".into(),
+            operator: "tester".into(),
+            action: "payload.generate".into(),
+            success: false,
+            target_cidr: "127.0.0.1/32".into(),
+            authorization_ref: "REF-NC".into(),
+            payload: "test/payload".into(),
+            format: Some("raw".into()),
+            lhost: Some("127.0.0.1".into()),
+            lport: Some(4444),
+            output_file: None,
+            output_sha256: None,
+            error: None,
+        };
+        let err = finalize_output(
+            out_path.to_str().unwrap(),
+            &tmp1,
+            log_path.to_str().unwrap(),
+            ev,
+        )
+        .unwrap_err();
+        assert!(err.contains("already exists"));
+        assert_eq!(fs::read(&out_path).unwrap(), b"ORIGINAL");
+
+        // Explicit overwrite replaces the file
+        let ev2 = AuditEvent {
+            ts: "2026-12-25T12:00:01Z".into(),
+            operator: "tester".into(),
+            action: "payload.generate".into(),
+            success: false,
+            target_cidr: "127.0.0.1/32".into(),
+            authorization_ref: "REF-OW".into(),
+            payload: "test/payload".into(),
+            format: Some("raw".into()),
+            lhost: Some("127.0.0.1".into()),
+            lport: Some(4444),
+            output_file: None,
+            output_sha256: None,
+            error: None,
+        };
+        finalize_output_with_mode(
+            out_path.to_str().unwrap(),
+            &tmp1,
+            log_path.to_str().unwrap(),
+            ev2,
+            true,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&out_path).unwrap(), b"NEW_DATA");
+
+        // Reject {sha8} inside directory path
+        assert!(validate_output_path("/tmp/dir_{sha8}/file.bin").is_err());
+        assert!(validate_output_path("/tmp/file\nname.bin").is_err());
+        assert!(validate_output_path("/tmp/ok_{sha8}.bin").is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

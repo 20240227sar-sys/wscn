@@ -1,19 +1,46 @@
 use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub fn run(cmd: &str, args: &[&str]) -> (bool, String, String) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CmdStatus {
+    Ok,
+    NotFound,
+    PermissionDenied,
+    Failed(Option<i32>),
+}
+
+pub fn run_cmd(cmd: &str, args: &[&str]) -> (CmdStatus, String, String) {
     match Command::new(cmd).args(args).output() {
-        Ok(o) => (
-            o.status.success(),
-            String::from_utf8_lossy(&o.stdout).into_owned(),
-            String::from_utf8_lossy(&o.stderr).into_owned(),
-        ),
-        Err(e) => (false, String::new(), format!("{cmd}: {e}")),
+        Ok(o) => {
+            let status = if o.status.success() {
+                CmdStatus::Ok
+            } else {
+                CmdStatus::Failed(o.status.code())
+            };
+            (
+                status,
+                String::from_utf8_lossy(&o.stdout).into_owned(),
+                String::from_utf8_lossy(&o.stderr).into_owned(),
+            )
+        }
+        Err(e) => {
+            let status = match e.kind() {
+                ErrorKind::NotFound => CmdStatus::NotFound,
+                ErrorKind::PermissionDenied => CmdStatus::PermissionDenied,
+                _ => CmdStatus::Failed(None),
+            };
+            (status, String::new(), format!("{cmd}: {e}"))
+        }
     }
+}
+
+pub fn run(cmd: &str, args: &[&str]) -> (bool, String, String) {
+    let (status, out, err) = run_cmd(cmd, args);
+    (status == CmdStatus::Ok, out, err)
 }
 
 pub fn esc(s: &str) -> String {
@@ -188,7 +215,6 @@ impl Sha256 {
     }
 }
 
-#[cfg(test)]
 pub fn sha256_hex(data: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(data);
@@ -222,14 +248,23 @@ pub fn sha256_of(path: &str) -> Result<String, String> {
     Ok(to_hex(&hasher.finalize()))
 }
 
-pub fn expand_home(log_path: &str) -> String {
+pub fn expand_home_checked(log_path: &str) -> Result<String, String> {
     if log_path == "~" {
-        env::var("HOME").unwrap_or_else(|_| "/root".into())
+        let home = env::var("HOME")
+            .map_err(|_| "HOME is not set; pass an explicit path".to_string())?;
+        if home.trim().is_empty() {
+            return Err("HOME is empty; pass an explicit path".into());
+        }
+        Ok(home)
     } else if let Some(rest) = log_path.strip_prefix("~/") {
-        let home = env::var("HOME").unwrap_or_else(|_| "/root".into());
-        format!("{}/{rest}", home.trim_end_matches('/'))
+        let home = env::var("HOME")
+            .map_err(|_| "HOME is not set; pass an explicit path".to_string())?;
+        if home.trim().is_empty() {
+            return Err("HOME is empty; pass an explicit path".into());
+        }
+        Ok(format!("{}/{rest}", home.trim_end_matches('/')))
     } else {
-        log_path.to_string()
+        Ok(log_path.to_string())
     }
 }
 
@@ -238,10 +273,56 @@ pub fn resolve_audit_path(log_path: &str) -> Result<PathBuf, String> {
     if trimmed.is_empty() {
         return Err("audit log path must not be empty".into());
     }
-    Ok(PathBuf::from(expand_home(trimmed)))
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("audit log path must not contain control characters".into());
+    }
+    Ok(PathBuf::from(expand_home_checked(trimmed)?))
+}
+
+fn reject_symlink(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "audit log '{}' is a symlink (refusing to write)",
+                    path.display()
+                ));
+            }
+            if !meta.file_type().is_file() {
+                return Err(format!(
+                    "audit log '{}' is not a regular file",
+                    path.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("stat audit '{}': {e}", path.display())),
+    }
+}
+
+/// Validates that the audit log target is not a symlink and its parent dir can be created.
+/// Does not create an empty audit file before confirmation.
+pub fn check_audit_writable(log_path: &str) -> Result<PathBuf, String> {
+    let path = resolve_audit_path(log_path)?;
+    reject_symlink(&path)?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            if parent.exists() && !parent.is_dir() {
+                return Err(format!(
+                    "audit dir '{}' is not a directory",
+                    parent.display()
+                ));
+            }
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("create audit dir '{}': {e}", parent.display()))?;
+        }
+    }
+    Ok(path)
 }
 
 fn open_audit_file(path: &Path) -> Result<File, String> {
+    reject_symlink(path)?;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)
@@ -255,22 +336,128 @@ fn open_audit_file(path: &Path) -> Result<File, String> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    opts.open(path)
-        .map_err(|e| format!("open audit '{}': {e}", path.display()))
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("open audit '{}': {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = file.metadata() {
+            let mode = meta.permissions().mode() & 0o777;
+            if (mode & 0o077) != 0 {
+                let mut perms = meta.permissions();
+                perms.set_mode(0o600);
+                let _ = file.set_permissions(perms);
+            }
+        }
+    }
+    Ok(file)
 }
 
-pub fn check_audit_writable(log_path: &str) -> Result<PathBuf, String> {
-    let path = resolve_audit_path(log_path)?;
-    let _file = open_audit_file(&path)?;
-    Ok(path)
-}
-
+#[cfg(test)]
 pub fn append_audit(log_path: &str, line: &str) -> Result<(), String> {
     let path = resolve_audit_path(log_path)?;
     let mut file = open_audit_file(&path)?;
     writeln!(file, "{line}").map_err(|e| format!("write audit '{}': {e}", path.display()))?;
     file.flush()
-        .map_err(|e| format!("flush audit '{}': {e}", path.display()))
+        .map_err(|e| format!("flush audit '{}': {e}", path.display()))?;
+    file.sync_all()
+        .map_err(|e| format!("sync audit '{}': {e}", path.display()))
+}
+
+fn extract_json_str_field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let pat = format!("\"{key}\":\"");
+    let start = line.find(&pat)? + pat.len();
+    let rest = &line[start..];
+    let end = rest.find('"')?;
+    Some(&rest[..end])
+}
+
+fn last_audit_hash(path: &Path) -> Result<String, String> {
+    match File::open(path) {
+        Ok(f) => {
+            let reader = BufReader::new(f);
+            let mut last = None;
+            for line in reader.lines() {
+                let l = line.map_err(|e| format!("read audit '{}': {e}", path.display()))?;
+                if !l.trim().is_empty() {
+                    last = Some(l);
+                }
+            }
+            if let Some(l) = last {
+                Ok(extract_json_str_field(&l, "entry_sha256")
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| "legacy".to_string()))
+            } else {
+                Ok("genesis".to_string())
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok("genesis".to_string()),
+        Err(e) => Err(format!("open audit '{}': {e}", path.display())),
+    }
+}
+
+/// Appends a tamper-evident hash-chained JSONL audit entry.
+pub fn append_audit_chained(log_path: &str, event_json: &str) -> Result<(), String> {
+    let path = resolve_audit_path(log_path)?;
+    reject_symlink(&path)?;
+    let prev = last_audit_hash(&path)?;
+    let material = format!("{prev}\n{event_json}");
+    let entry_hash = sha256_hex(material.as_bytes());
+    let wrapped = format!(
+        "{{\"prev_sha256\":\"{prev}\",\"entry_sha256\":\"{entry_hash}\",\"event\":{event_json}}}"
+    );
+    let mut file = open_audit_file(&path)?;
+    writeln!(file, "{wrapped}").map_err(|e| format!("write audit '{}': {e}", path.display()))?;
+    file.flush()
+        .map_err(|e| format!("flush audit '{}': {e}", path.display()))?;
+    file.sync_all()
+        .map_err(|e| format!("sync audit '{}': {e}", path.display()))
+}
+
+/// Verifies every hash-chained entry in an audit log file.
+/// Returns the number of verified entries on success.
+#[allow(dead_code)]
+pub fn verify_audit_chain(log_path: &str) -> Result<usize, String> {
+    let path = resolve_audit_path(log_path)?;
+    let file = File::open(&path).map_err(|e| format!("open audit '{}': {e}", path.display()))?;
+    let reader = BufReader::new(file);
+    let mut expected_prev = "genesis".to_string();
+    let mut count = 0usize;
+    for (idx, line) in reader.lines().enumerate() {
+        let l = line.map_err(|e| format!("read audit '{}': {e}", path.display()))?;
+        if l.trim().is_empty() {
+            continue;
+        }
+        let prev = extract_json_str_field(&l, "prev_sha256")
+            .ok_or_else(|| format!("line {}: missing prev_sha256", idx + 1))?;
+        let recorded_hash = extract_json_str_field(&l, "entry_sha256")
+            .ok_or_else(|| format!("line {}: missing entry_sha256", idx + 1))?;
+        if prev != expected_prev {
+            return Err(format!(
+                "line {}: chain broken (expected prev '{expected_prev}', got '{prev}')",
+                idx + 1
+            ));
+        }
+        let ev_marker = ",\"event\":";
+        let ev_pos = l
+            .find(ev_marker)
+            .ok_or_else(|| format!("line {}: missing event payload", idx + 1))?;
+        let ev_end = l
+            .rfind('}')
+            .ok_or_else(|| format!("line {}: malformed JSONL line", idx + 1))?;
+        let event_json = &l[ev_pos + ev_marker.len()..ev_end];
+        let computed = sha256_hex(format!("{prev}\n{event_json}").as_bytes());
+        if computed != recorded_hash {
+            return Err(format!(
+                "line {}: entry hash mismatch (expected '{recorded_hash}', got '{computed}')",
+                idx + 1
+            ));
+        }
+        expected_prev = recorded_hash.to_string();
+        count += 1;
+    }
+    Ok(count)
 }
 
 #[cfg(test)]
@@ -376,5 +563,36 @@ mod tests {
         let p = resolve_audit_path("audit.log").unwrap();
         assert_eq!(p, PathBuf::from("audit.log"));
         assert!(p.parent().unwrap().as_os_str().is_empty());
+    }
+
+    #[test]
+    fn audit_hash_chain_verifies_and_detects_tampering() {
+        let dir = tmp_dir("chain");
+        let log = dir.join("audit.log");
+        let lp = log.to_str().unwrap();
+        append_audit_chained(lp, "{\"action\":\"a\",\"success\":true}").unwrap();
+        append_audit_chained(lp, "{\"action\":\"b\",\"success\":false}").unwrap();
+        assert_eq!(verify_audit_chain(lp).unwrap(), 2);
+
+        // Tamper with the first entry
+        let orig = fs::read_to_string(&log).unwrap();
+        let tampered = orig.replace("\"success\":true", "\"success\":false");
+        fs::write(&log, tampered).unwrap();
+        assert!(verify_audit_chain(lp).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit_rejects_symlink_target() {
+        let dir = tmp_dir("symlink");
+        let real = dir.join("real.log");
+        let link = dir.join("link.log");
+        fs::write(&real, b"").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(check_audit_writable(link.to_str().unwrap()).is_err());
+        assert!(append_audit_chained(link.to_str().unwrap(), "{\"x\":1}").is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

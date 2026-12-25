@@ -11,10 +11,13 @@ fn print_help() {
     println!("Usage:");
     println!("  wscn net | iface | info");
     println!("  wscn wifi [--json]");
-    println!("  wscn scan --cidr <C> [--ports top|list] [--all-ports] [--timeout-ms <ms>] [--concurrency <n>] [--banner-ms <ms>] [--no-banner] [--json]");
-    println!("  wscn payload [--config <file> | --payload <p> --lhost <h> --lport <port> [--format <f>] [--arch <a>] [--platform <plat>] [--encoder <e>] [--iterations <n>]] --target-cidr <C> [--auth-ref <ref>] [--operator <op>] [--out <path>] [--log <path>] [--dry-run] [--yes]");
+    println!("  wscn scan --cidr <C> [--ports top|list] [--all-ports] [--udp] [--timeout-ms <ms>] [--concurrency <n>] [--banner-ms <ms>] [--no-banner] [--show-state] [--json]");
+    println!("  wscn payload [--config <file> | --payload <p> --lhost <h> --lport <port> [--format <f>] [--arch <a>] [--platform <plat>] [--encoder <e>] [--iterations <n>]] --target-cidr <C> [--auth-ref <ref>] [--operator <op>] [--out <path>] [--overwrite] [--log <path>] [--dry-run] [--yes]");
     println!("  wscn -V | --version");
     println!("  wscn -h | --help");
+    println!("Notes:");
+    println!("  --auth-ref is a self-asserted reference label recorded in audit logs, not external verification.");
+    println!("  wifi requires nmcli or iw with wireless hardware access (may be unavailable on non-root/PRoot/Termux).");
 }
 
 fn main() {
@@ -25,6 +28,10 @@ fn main() {
     }
     if a[0] == "-V" || a[0] == "--version" {
         println!("wscn {VERSION}");
+        return;
+    }
+    if a.len() >= 2 && (a[1] == "-h" || a[1] == "--help") {
+        print_help();
         return;
     }
     let r = match a[0].as_str() {
